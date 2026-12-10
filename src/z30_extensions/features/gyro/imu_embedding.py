@@ -108,11 +108,15 @@ def frame_source(hook_offset, slot_offset):
     '''
 
 
-def imu_source(autostart):
+def imu_source(autostart, tick_cb=None):
     """imu_hook's IMU-task hook with one more autostart trigger: while the module
     is not armed and no request is pending, an open clip (1..10 open files in the
     movie writer) requests the built-in copy as the e-VR hook does."""
     c = constant
+    tick = ''
+    if tick_cb:
+        from ...assembly import invoke
+        tick = f' {invoke(tick_cb)}'
     return f'''
         push {{r4, r5}};
         ldr.w r12, ={imu_hook.ACCEL_READ | 1}; blx r12;
@@ -130,7 +134,7 @@ def imu_source(autostart):
         ldr r2, [r2]; cmp r2, #0; beq stock; cmp r2, #{MAX_FILES}; bhi stock;
         movs r2, #{evr_builtin.REQUESTED}; str r2, [r3];
         start: ldr.w r12, ={autostart | 1}; blx r12;
-        stock: mov r0, r4;
+        stock:{tick} mov r0, r4;
         pop {{r4, r5}};
         cmp r0, #1; bne failed;
         ldr.w pc, ={imu_hook.SUCCESS | 1};
@@ -147,13 +151,19 @@ def add(plan):
     if plan.image.words(imu_hook.IMU_CELL, 1) != (0,):
         raise ValueError('IMU hook cell is not zero in stock data')
     started = evr_builtin.add(plan, code)
-    stub = plan.alloc(bytes(SIZES['imu']))
-    raw = assemble(imu_source(started['autostart']), stub, SIZES['imu'])
+    flog = plan.features.get('flight_log')
+    tick_cb = int(flog['tick'], 16) & ~1 if flog else None
+    imu_size = SIZES['imu'] + (24 if tick_cb else 0)
+    stub = plan.alloc(bytes(imu_size))
+    raw = assemble(imu_source(started['autostart'], tick_cb=tick_cb), stub, imu_size)
     for target in (imu_hook.ACCEL_READ, imu_hook.SUCCESS, imu_hook.FAILURE, started['autostart']):
         if (target | 1).to_bytes(4, 'little') not in raw:
             raise ValueError('imu-embedding IMU hook lost a stock call or branch target')
     plan.put(stub, raw)
     plan.edit(imu_hook.SITE, jump(imu_hook.SITE, stub, 8), 'imu-task-hook', expected=imu_hook.STOCK)
+    if flog:
+        flog['imu_hooked'] = True
+        flog['imu_owner'] = 'imu-embedding'
     if not 0 < hook_offset < len(code) or hook_offset & 1:
         raise ValueError('imu_frame_hook offset is outside the payload')
     frame = plan.alloc(bytes(SIZES['frame']))

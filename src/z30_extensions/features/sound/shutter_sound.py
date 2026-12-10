@@ -49,7 +49,7 @@ def prepare_ids(plan):
 def code(plan, f, parts, anchor_table):
     from .audio import audio_code
     from .settings import settings_code
-    codes = audio_code(f, parts['path_table'], anchor_table)
+    codes = audio_code(f, parts['path_table'], anchor_table, plan=plan)
     config_path = plan.alloc(b'A:\\WL-SOUND.CFG\0')
     codes.update(settings_code(f, config_path))
     return codes

@@ -88,10 +88,21 @@ def add(plan, code, choice=None):
         raise ValueError('Shared cache routine exceeds its slot')
     plan.put(sync, raw)
     c = constant
-    auto = plan.alloc(bytes(384))
+    from ..debug import flight_log as flog
+    log_en = flog.emit(plan, flog.EVT_GYRO_AUTO, flog.FLAG_ENTER, flog.BIT_GYRO_AUTO,
+                       f'{c("r1", len(code))}')
+    log_ex_ok = flog.emit(plan, flog.EVT_GYRO_AUTO, flog.FLAG_EXIT, flog.BIT_GYRO_AUTO,
+                          'ldr r1,[r4];movs r2,#1;')
+    log_ex_fail = flog.emit(plan, flog.EVT_GYRO_AUTO, flog.FLAG_EXIT, flog.BIT_GYRO_AUTO,
+                            'ldr r1,[r4];movs r2,#0;')
+    log_ex_idle = flog.emit(plan, flog.EVT_GYRO_AUTO, flog.FLAG_EXIT, flog.BIT_GYRO_AUTO,
+                            'movs r1,#0;movs r2,#2;')
+    auto_size = 384 + (256 if flog.enabled(plan) else 0)
+    auto = plan.alloc(bytes(auto_size))
     plan.put(auto, assemble(f'''
         push {{r4-r7,lr}};
         {c('r4', AUTO_CELL)} movs r0,#{BUSY}; str r0,[r4];
+        {log_en}
         {f"{c('r0', GYRO_KEY)} {invoke(getter)} cmp r0,#{CHOICE_OFF}; beq idle;" if choice else ''}
         {c('r0', lay['total'])} movs r1,#0; {invoke(POOL_ALLOC)}
         cmp r0,#0; beq fail; mov r5,r0; tst r5,#7; bne fail;
@@ -111,12 +122,15 @@ def add(plan, code, choice=None):
         mov r0,r6; mov r1,r7; blx r3;
         {c('r0', lay['slot'])} ldr r3,[r5,r0];
         mov r0,r6; mov r1,r7; blx r3;
+        {log_ex_ok}
         pop {{r4-r7,pc}};
         fail: {c('r0', FAILED)} str r0,[r4];
+        {log_ex_fail}
         pop {{r4-r7,pc}};
         idle: movs r0,#0; str r0,[r4];
+        {log_ex_idle}
         pop {{r4-r7,pc}};
-    ''', auto, 384))
+    ''', auto, auto_size))
     plan.features['evr_builtin'] = dict(
         cell=hex(AUTO_CELL), code=hex(blob), code_bytes=len(code), autostart=hex(auto),
         layout={k: hex(v) for k, v in lay.items()},

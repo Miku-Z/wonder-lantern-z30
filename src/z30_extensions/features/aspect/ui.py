@@ -75,8 +75,11 @@ PREVIEW_DIRECT_HOOKS = (
 
 def prepare(plan, f, resources, allocation_size, *, trace=False, border=False, border_diagnostic=False,
             border_lease=False, mask=False, mask_trial=False):
+    from ..debug import flight_log as flog
     sizes = dict(SIZES)
-    for key, size in SIZES.items():
+    if flog.enabled(plan):
+        sizes['aspect_select'] += 128
+    for key, size in sizes.items():
         f[key] = plan.alloc(bytes(size))
     page_offset, state_offset = allocation_size, allocation_size + 44
     strings = {k: resources.alloc(v) for k, v in
@@ -159,7 +162,9 @@ def prepare(plan, f, resources, allocation_size, *, trace=False, border=False, b
     # mode, no state, the area setter failed). The selection core of aspect_action without
     # the page: for callers outside the menu (the i-menu item of imenu-page2). A failed
     # save keeps the selection, as the page does (it only shows the error).
-    codes['aspect_select'] = f'''push {{r4-r9,lr}};sub sp,#4;mov r5,r0;movs r4,#0;cmp r5,#6;bhi done;
+    log_as_en = flog.emit(plan, flog.EVT_ASPECT_SEL, flog.FLAG_ENTER, flog.BIT_ASPECT_SEL, 'mov r1,r5;')
+    log_as_ex = flog.emit(plan, flog.EVT_ASPECT_SEL, flog.FLAG_EXIT, flog.BIT_ASPECT_SEL, 'mov r1,r5;mov r2,r4;')
+    codes['aspect_select'] = f'''push {{r4-r9,lr}};sub sp,#4;mov r5,r0;movs r4,#0;{log_as_en}cmp r5,#6;bhi done;
         {c('r0',0x188c)}{n(0x101993de)}cmp r0,#0;bne done;
         {call('aspect_get')}cmp r0,#0;beq done;mov r6,r0;ldr r7,[r6];ldr r9,[r6,#8];
         cmp r5,#0;beq disable;cmp r7,#0;bne area;
@@ -174,7 +179,7 @@ def prepare(plan, f, resources, allocation_size, *, trace=False, border=False, b
         {call('aspect_save')}
         ok:movs r4,#1;b done;
         rollback:str r7,[r6];str r9,[r6,#8];dmb ish;
-        done:mov r0,r4;add sp,#4;pop {{r4-r9,pc}};'''
+        done:{log_as_ex}mov r0,r4;add sp,#4;pop {{r4-r9,pc}};'''
     # Pure address translation to immutable per-profile tables. No ROM/RAM
     # geometry table is edited when the user changes the selected profile.
     codes['aspect_translate'] = f'''push {{r4-r6,lr}};mov r4,r0;{call('aspect_get')}

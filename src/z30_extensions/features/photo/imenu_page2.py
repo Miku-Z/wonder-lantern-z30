@@ -309,7 +309,13 @@ def add(plan):
     check_stock(im)
     state = {k: int(v, 16) & ~1 for k, v in plan.features['imenu_page2_state']['functions'].items()}
     ensure = int(plan.features['menu_framework']['functions']['ensure'], 16) & ~1
-    f = {name: plan.alloc(bytes(size)) for name, size in SIZES.items()}
+    from ..debug import flight_log as flog
+    extra_sizes = dict(SIZES)
+    if flog.enabled(plan):
+        for k in ('imenu_up', 'imenu_down', 'imenu_f1_up', 'imenu_f1_down'):
+            extra_sizes[k] += 64
+        extra_sizes['imenu_cell_step'] += 128
+    f = {name: plan.alloc(bytes(size)) for name, size in extra_sizes.items()}
     fn = lambda name: n(f[name] if name in f else state[name])
     back = lambda address: f'ldr.w pc,={address | 1};'
     framework = plan.features['menu_framework']['functions']
@@ -451,9 +457,11 @@ def add(plan):
     # The stock up / down handlers, replayed (the literal as a constant).
     codes['imenu_up_stock'] = f'''{c('r0',IMENU)}push {{r4,lr}};movs r4,#0;ldrb r0,[r0,#1];{back(UP[0] + 8)}'''
     codes['imenu_down_stock'] = f'''push {{r4,lr}};{n(CURRENT)}{c('r1',IMENU)}{back(DOWN[0] + 8)}'''
-    for name, edge, step in (('imenu_up', 'bhs', 'adds r1,r5,#6'), ('imenu_down', 'blo', 'subs r1,r5,#6')):
+    for dir_code, (name, edge, step) in enumerate((('imenu_up', 'bhs', 'adds r1,r5,#6'), ('imenu_down', 'blo', 'subs r1,r5,#6'))):
         # The stock handler first; a flip only when it left the cursor on the edge row of
         # the photo grid (in the portrait 4x3 layout the stock-hooked move always wraps).
+        log_flip = flog.emit(plan, flog.EVT_IMENU_FLIP, flog.FLAG_INFO, flog.BIT_NONE,
+                             f'movs r1,#{dir_code};ldr r2,[sp,#4];mov r3,r5;')
         codes[name] = f'''push {{r4-r7,lr}};sub sp,#4;
             {c('r0',IMENU)}ldrb r0,[r0,#1];cmp r0,#0;bne plain;
             {n(CURRENT)}mov r5,r0;{fn(name + '_stock')}mov r6,r0;
@@ -464,15 +472,19 @@ def add(plan):
             {n(CURRENT)}cmp r0,r5;bne out;
             {n(ensure)}{fn('imenu_state')}cmp r0,#0;beq out;
             ldr r1,[r0,#{PAGE}];eor r1,r1,#1;str r1,[r0,#{PAGE}];dmb ish;
+            {log_flip}
             {step};{c('r0',CURSOR_KEY)}{n(SET)}
             {fn('imenu_labels')}{n(GRID_SUBSTATE)}{n(REBUILD)}movs r6,#0;
             out:mov r0,r6;add sp,#4;pop {{r4-r7,pc}};
             plain:add sp,#4;pop {{r4-r7,lr}};{back(f[name + '_stock'])}'''
-    for name, edge, flip, stay in (('imenu_f1_up', 'bhs', 'movs r1,#6', 'mvn r1,#5'),
-                                   ('imenu_f1_down', 'blo', 'mvn r1,#5', 'movs r1,#6')):
+    for dir_code, (name, edge, flip, stay) in enumerate((('imenu_f1_up', 'bhs', 'movs r1,#6', 'mvn r1,#5'),
+                                                         ('imenu_f1_down', 'blo', 'mvn r1,#5', 'movs r1,#6')), 2):
+        log_flip = flog.emit(plan, flog.EVT_IMENU_FLIP, flog.FLAG_INFO, flog.BIT_NONE,
+                             f'movs r1,#{dir_code};ldr r2,[sp,#4];mov r3,r5;')
         codes[name] = f'''push {{r4-r6,lr}};{c('r4',F1_CELL)}ldrsh.w r5,[r4];cmp r5,#{SLOTS - 1};bhi stock;cmp r5,#6;{edge} stock;
             {n(ensure)}{fn('imenu_state')}cmp r0,#0;beq stock;
             ldr r1,[r0,#{PAGE}];eor r1,r1,#1;str r1,[r0,#{PAGE}];dmb ish;
+            {log_flip}
             {n(ACTIVE_PAGE)}{n(F1_ICONS)}
             mov r0,r4;{flip};movs r2,#0;pop {{r4-r6,lr}};{back(F1_MOVE)}
             stock:mov r0,r4;{stay};movs r2,#0;pop {{r4-r6,lr}};{back(F1_MOVE)}'''
@@ -566,14 +578,23 @@ def add(plan):
         # imenu_cell_step(step, ok): on page 2 of the photo grid with one of these items focused,
         # change it; on a change keep the cell as the remembered cursor and rebuild. 1 when it
         # was such a cell (the key is then taken, also when the camera refuses the change).
+        log_step_en = flog.emit(plan, flog.EVT_IMENU_STEP, flog.FLAG_ENTER, flog.BIT_IMENU_STEP,
+                                'mov r1,r4;mov r2,r7;ldr r3,[sp,#20];')
+        log_step_ex = flog.emit(plan, flog.EVT_IMENU_STEP, flog.FLAG_EXIT, flog.BIT_IMENU_STEP,
+                                'mov r1,r4;ldr r2,[sp,#16];mov r3,r7;')
         codes['imenu_cell_step'] = f'''push {{r4-r7,lr}};sub sp,#12;mov r7,r0;str r1,[sp,#4];movs r0,#0;str r0,[sp];
-            {c('r0',IMENU)}ldrb r0,[r0,#1];cmp r0,#0;bne done;
-            {fn('imenu_state')}cmp r0,#0;beq done;ldr r1,[r0,#{PAGE}];cmp r1,#1;bne done;mov r4,r0;
-            {n(CURRENT)}cmp r0,#{SLOTS - 1};bhi done;mov r6,r0;adds r4,#{CODES};ldrb r4,[r4,r0];
-            {dispatch}b done;
+            {c('r0',IMENU)}ldrb r0,[r0,#1];cmp r0,#0;bne done_plain;
+            {fn('imenu_state')}cmp r0,#0;beq done_plain;ldr r1,[r0,#{PAGE}];cmp r1,#1;bne done_plain;mov r4,r0;
+            {n(CURRENT)}cmp r0,#{SLOTS - 1};bhi done_plain;mov r6,r0;adds r4,#{CODES};ldrb r4,[r4,r0];
+            {dispatch}b done_plain;
             {bodies}
             changed:mov r1,r6;{c('r0',CURSOR_KEY)}{n(SET)}{fn('imenu_labels')}{n(GRID_SUBSTATE)}{n(REBUILD)}
-            done:ldr r0,[sp];add sp,#12;pop {{r4-r7,pc}};'''
+            done:{log_step_ex}
+            done_plain:ldr r0,[sp];add sp,#12;pop {{r4-r7,pc}};'''
+        codes['imenu_cell_step'] = codes['imenu_cell_step'].replace(
+            'movs r0,#1;str r0,[sp];',
+            f'movs r0,#1;str r0,[sp];{log_step_en}',
+        )
         step_case = (''.join(f"cmp r4,#{b['code']};beq step;" for b in stepped) +
                      f"b lend;step:movs r0,#1;movs r1,#1;{fn('imenu_cell_step')}movs r0,#0;pop {{r4-r6,pc}};")
     else:
@@ -636,7 +657,7 @@ def add(plan):
     codes['imenu_setting_set'] = f'''uxth r2,r0;{set_cases}push.w {{r4-r8,lr}};movs r7,#0;mov r5,r0;uxth r0,r0;{back(SETTING_SET[0] + 10)}'''
     codes['imenu_ok_stock'] = f'''push.w {{r1-r9,lr}};{n(CURRENT)}mov r5,r0;{back(OK[0] + 10)}'''
     for name, source in codes.items():
-        plan.put(f[name], assemble(source, f[name], SIZES[name]))
+        plan.put(f[name], assemble(source, f[name], extra_sizes[name]))
 
     # The f1 item list: a copy of its event tables with every row's callback on a thunk.
     dispatch = list(im.words(header[4], LIST_ROWS))

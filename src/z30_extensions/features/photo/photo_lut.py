@@ -361,15 +361,26 @@ def _apply_nv12_asm():
     )
 
 
-def _pool_and_load_asm(mipu_buf):
+def _pool_and_load_asm(mipu_buf, plan=None):
     """plut_release_pool(r0=state) and plut_ensure_loaded(r0=state, r1=slot) -> 1 or error."""
+    from ..debug import flight_log as flog
+    log_rel_en = flog.emit(plan, flog.EVT_LUT_REL, flog.FLAG_ENTER, flog.BIT_LUT_REL,
+                           f'mov r1,r5;ldr r2,[r4,#{ST_POOL_IDX}];ldr r3,[r4,#{ST_LOADED_SLOT}];') if plan else ''
+    log_rel_ex = flog.emit(plan, flog.EVT_LUT_REL, flog.FLAG_EXIT, flog.BIT_LUT_REL,
+                           'mov r1,r5;') if plan else ''
+    log_ld_en = flog.emit(plan, flog.EVT_LUT_LOAD, flog.FLAG_ENTER, flog.BIT_LUT_LOAD,
+                          f'mov r1,r5;mov r2,r6;ldr r3,[r4,#{ST_POOL_IDX}];') if plan else ''
+    log_ld_ex = flog.emit(plan, flog.EVT_LUT_LOAD, flog.FLAG_EXIT, flog.BIT_LUT_LOAD,
+                          f'mov r1,r5;ldr r2,[sp,#0];ldr r3,[r4,#{ST_LOAD_MS}];') if plan else ''
     return (
         'plut_release_pool:push {r4-r5,lr};mov r4,r0;'
         f'ldr r5,[r4,#{ST_WRAPPER}];cmp r5,#0;beq rel_done;'
-        f'ldr r1,[r4,#{ST_POOL_IDX}];movs r2,#0;'
+        + log_rel_en
+        + f'ldr r1,[r4,#{ST_POOL_IDX}];movs r2,#0;'
         f'str r2,[r4,#{ST_WRAPPER}];str r2,[r4,#{ST_TABLE}];str r2,[r4,#{ST_LOADED_SLOT}];'
         f'dmb sy;mov r0,r5;{n(POOL_FREE)}'
-        'rel_done:pop {r4-r5,pc};'
+        + log_rel_ex
+        + 'rel_done:pop {r4-r5,pc};'
 
         'plut_ensure_loaded:push {r4-r9,lr};sub sp,#544;'
         'mov r4,r0;mov r5,r1;'
@@ -403,7 +414,8 @@ def _pool_and_load_asm(mipu_buf):
 
         # Build "A:\\Z30\\LUT\\LUT1.YF4\0" at sp+512 (20 bytes).
         'do_sd_load:'
-        f'movs r0,#0;str r0,[r4,#{ST_LOADED_SLOT}];'
+        + log_ld_en
+        + f'movs r0,#0;str r0,[r4,#{ST_LOADED_SLOT}];'
         f'{c("r0", MS_CLOCK)}ldr r9,[r0];'
         'add r0,sp,#512;'
         + c('r1', int.from_bytes(b'A:\\Z', 'little')) + 'str r1,[r0,#0];'
@@ -413,11 +425,11 @@ def _pool_and_load_asm(mipu_buf):
         + c('r1', int.from_bytes(b'YF4\x00', 'little')) + 'str r1,[r0,#16];'
         'add r1,r5,#48;strb r1,[r0,#14];'
         f'movs r1,#0;movs r2,#0x20;{n(FS_OPEN)}'
-        f'mov r8,r0;cmp r8,#0;bge open_ok;movs r0,#{R_FS_OPEN};b load_exit;'
+        f'mov r8,r0;cmp r8,#0;bge open_ok;movs r0,#{R_FS_OPEN};b load_done;'
         'open_ok:movs r0,#0;str r0,[sp,#536];'
         f'mov r0,r8;movs r1,#0;movs r2,#2;add r3,sp,#536;{n(FS_SEEK)}'
         f'ldr r0,[sp,#536];{c("r1", YF4_FILE_BYTES)}cmp r0,r1;beq size_ok;'
-        f'mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_SIZE};b load_exit;'
+        f'mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_SIZE};b load_done;'
         'size_ok:movs r0,#0;str r0,[sp,#536];'
         f'mov r0,r8;movs r1,#0;movs r2,#0;add r3,sp,#536;{n(FS_SEEK)}'
         # Read 512-byte header into 64B-aligned pool buffer r6 with cache maintenance (FS_READ uses DMA!),
@@ -447,8 +459,12 @@ def _pool_and_load_asm(mipu_buf):
         f'mov r0,r8;{n(FS_CLOSE)}'
         f'dmb sy;str r5,[r4,#{ST_LOADED_SLOT}];'
         f'{c("r0", MS_CLOCK)}ldr r0,[r0];subs r0,r0,r9;str r0,[r4,#{ST_LOAD_MS}];'
+        'movs r0,#1;'
+        'load_done:'
+        + log_ld_ex
+        + 'b load_exit;'
         'load_ok:movs r0,#1;b load_exit;'
-        f'read_fail:movs r0,#1;bl plut_draw_popup;mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_READ};'
+        f'read_fail:movs r0,#1;bl plut_draw_popup;mov r0,r8;{n(FS_CLOSE)}movs r0,#{R_FS_READ};b load_done;'
         'load_exit:add sp,#544;pop {r4-r9,pc};'
     )
 
@@ -484,8 +500,13 @@ def _boot_preview_asm(ensure, plut_get, buffer, mipu_buf):
     )
 
 
-def _hook_asm(get, state_offset):
+def _hook_asm(get, state_offset, plan=None):
     """photo_lut_hook(r0=args, r1=ctx, r2=site): called from 0x10096EE6 gate."""
+    from ..debug import flight_log as flog
+    log_en = flog.emit(plan, flog.EVT_LUT_HOOK, flog.FLAG_ENTER, flog.BIT_LUT_HOOK,
+                       'mov r1,r6;mov r2,r8;ldr r3,[sp,#4];') if plan else ''
+    log_ex = flog.emit(plan, flog.EVT_LUT_HOOK, flog.FLAG_EXIT, flog.BIT_LUT_HOOK,
+                       f'mov r1,r6;ldr r2,[r7,#{ST_CODE}];ldr r3,[r7,#{ST_MS}];') if plan else ''
     return (
         'photo_lut_hook:push {r4-r11,lr};sub sp,#40;'
         'mov r4,r0;mov r5,r1;mov r6,r2;'
@@ -513,9 +534,10 @@ def _hook_asm(get, state_offset):
         f'is_prev:cmp r1,#{KIND_JPEG};bne hook_out;movs r9,#1;'
 
         # Acquire busy guard so pool teardown cannot free our table mid-frame.
-        f'site_ok:add r0,r7,#{ST_BUSY};ldrex r1,[r0];cmp r1,#0;bne hook_clrex;'
+        f'site_ok:add r0,r7,#{ST_BUSY};ldrex r2,[r0];cmp r2,#0;bne hook_clrex;'
         'movs r2,#1;strex r3,r2,[r0];cmp r3,#0;bne hook_out;dmb sy;'
-        f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp,#32];'
+        + log_en
+        + f'{c("r0", MS_CLOCK)}ldr r0,[r0];str r0,[sp,#32];'
         f'ldr r0,[r7,#{ST_CALLS}];adds r0,#1;str r0,[r7,#{ST_CALLS}];'
 
         # Validate image descriptor at args[0].
@@ -575,7 +597,8 @@ def _hook_asm(get, state_offset):
         f'{c("r1", MS_CLOCK)}ldr r1,[r1];ldr r2,[sp,#32];subs r1,r1,r2;str r1,[r7,#{ST_MS}];'
         f'ldr r1,[r7,#{ST_COUNT}];adds r1,#1;str r1,[r7,#{ST_COUNT}];'
         f'release_busy:dmb sy;movs r0,#0;str r0,[r7,#{ST_BUSY}];'
-        'hook_out:add sp,#40;pop {r4-r11,pc};'
+        + log_ex
+        + 'hook_out:add sp,#40;pop {r4-r11,pc};'
     )
 
 
@@ -608,8 +631,13 @@ def _is_empty_gate_asm(get, state_offset, release_fn):
     )
 
 
-def _teardown_gate_asm(get, state_offset, release_fn):
+def _teardown_gate_asm(get, state_offset, release_fn, plan=None):
     """Hook at 0x100CC710(r0=pool_idx): release our 64 MiB lease before pool deactivation."""
+    from ..debug import flight_log as flog
+    log_en = flog.emit(plan, flog.EVT_LUT_TEARDOWN, flog.FLAG_ENTER, flog.BIT_LUT_TEARDOWN,
+                       'mov r1,r4;ldr r2,[sp,#4];') if plan else ''
+    log_ex = flog.emit(plan, flog.EVT_LUT_TEARDOWN, flog.FLAG_EXIT, flog.BIT_LUT_TEARDOWN,
+                       'mov r1,r4;') if plan else ''
     return (
         'push {r0-r3,r4,lr};mov r4,r0;'
         f'{n(get)}cmp r0,#0;beq td_out;'
@@ -618,8 +646,10 @@ def _teardown_gate_asm(get, state_offset, release_fn):
         f'ldr r2,[r1,#{ST_POOL_IDX}];cmp r2,r4;bne td_out;'
         f'add r2,r1,#{ST_BUSY};ldrex r3,[r2];cmp r3,#0;bne td_clrex;'
         'movs r0,#1;strex r3,r0,[r2];cmp r3,#0;bne td_out;dmb sy;'
-        f'push {{r1,r2}};mov r0,r1;{n(release_fn)}pop {{r1,r2}};'
-        'dmb sy;movs r0,#0;str r0,[r2];b td_out;'
+        + log_en
+        + f'push {{r1,r2}};mov r0,r1;{n(release_fn)}pop {{r1,r2}};'
+        + log_ex
+        + 'dmb sy;movs r0,#0;str r0,[r2];b td_out;'
         'td_clrex:clrex;'
         'td_out:pop {r0-r3,r4,lr};'
         f'push {{r4,r5,r6,lr}};movs r4,#1;mov r6,r0;{n(0x100CC890)}'
@@ -725,7 +755,7 @@ def _mipu_hook_asm(get, state_offset, mipu_buf):
     )
 
 
-def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr, mipu_buf):
+def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr, mipu_buf, plan=None):
     """Assemble the Photo LUT hook + loader + NV16/NV12 kernels as one block.
 
     Entry table:
@@ -733,16 +763,18 @@ def build_core(address, get, state_offset, bitmap_addr, palette_addr, banks_addr
       +4: plut_release_pool(state)
       +8: plut_ensure_loaded(state, slot)
     """
+    from ..debug import flight_log as flog
+    extra = 512 if (plan and flog.enabled(plan)) else 0
     src = (
         'b.w photo_lut_hook;b.w plut_release_pool;b.w plut_ensure_loaded;'
-        + _hook_asm(get, state_offset)
-        + _pool_and_load_asm(mipu_buf)
+        + _hook_asm(get, state_offset, plan=plan)
+        + _pool_and_load_asm(mipu_buf, plan=plan)
         + _apply_nv16_asm()
         + _apply_nv12_asm()
         + _popup_asm(bitmap_addr, palette_addr, banks_addr)
         + _check_pages_asm()
     )
-    return assemble(src, address, CORE_BYTES)
+    return assemble(src, address, CORE_BYTES + extra)
 
 
 def gate_call(hook):
@@ -775,7 +807,7 @@ def add(plan, downstream=False):
     banks_addr = plan.alloc(bytes(8))
     mipu_buf = plan.alloc(bytes(MIPU_BLOCK_BYTES))
     core_addr = plan.address
-    core_code = build_core(core_addr, get, control['state_offset'], bitmap_addr, palette_addr, banks_addr, mipu_buf)
+    core_code = build_core(core_addr, get, control['state_offset'], bitmap_addr, palette_addr, banks_addr, mipu_buf, plan=plan)
     plan.alloc(core_code)
     hook_addr = core_addr
     release_addr = core_addr + 4
@@ -797,8 +829,10 @@ def add(plan, downstream=False):
     plan.edit(POOL_IS_EMPTY, jump(POOL_IS_EMPTY, emp_addr, len(POOL_IS_EMPTY_EXPECTED)),
               'Photo LUT: release 64 MiB pool lease when stock checks pool emptiness', POOL_IS_EMPTY_EXPECTED)
 
+    from ..debug import flight_log as flog
+    td_size = TEARDOWN_GATE_BYTES + (128 if flog.enabled(plan) else 0)
     td_addr = plan.address
-    td_code = assemble(_teardown_gate_asm(get, control['state_offset'], release_addr), td_addr, TEARDOWN_GATE_BYTES)
+    td_code = assemble(_teardown_gate_asm(get, control['state_offset'], release_addr, plan=plan), td_addr, td_size)
     plan.alloc(td_code)
     plan.edit(POOL_TEARDOWN, jump(POOL_TEARDOWN, td_addr, len(POOL_TEARDOWN_EXPECTED)),
               'Photo LUT: release 64 MiB pool lease before mode-switch teardown', POOL_TEARDOWN_EXPECTED)

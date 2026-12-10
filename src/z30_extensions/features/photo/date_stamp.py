@@ -228,7 +228,7 @@ def _draw(table):
         + _cache_rows() + _rect() + _lighten() + _place())
 
 
-def _gate(get, state_offset, grain=None, lut=None):
+def _gate(get, state_offset, grain=None, lut=None, plan=None):
     sites = ''.join(c('r1', site + 5) + 'cmp r5,r1;beq gate_hit;' for site in CALL_SITES)
     # Order on 0x10096EE6: photo-lut -> film-grain -> date-stamp -> stock JPEG encoder.
     before = ''
@@ -238,20 +238,28 @@ def _gate(get, state_offset, grain=None, lut=None):
     if grain:
         from .film_grain import gate_call
         before += gate_call(grain)
+    from ..debug import flight_log as flog
+    log_en = flog.emit(plan, flog.EVT_CAP_GATE, flog.FLAG_ENTER, flog.BIT_CAP_GATE,
+                       'mov r1,r5;mov r2,r4;ldr r3,[sp,#16];') if plan else ''
+    log_ex = flog.emit(plan, flog.EVT_CAP_GATE, flog.FLAG_EXIT, flog.BIT_CAP_GATE,
+                       'mov r1,r5;mov r2,r4;') if plan else ''
     return (
         f'push {{r0-r3,r5,lr}};mov r5,lr;{sites}b gate_out;'
-        f'gate_hit:{before}{n(get)}cmp r0,#0;beq gate_out;'
+        f'gate_hit:{log_en}{before}{n(get)}cmp r0,#0;beq gate_hit_done;'
         + c('r1', state_offset)
-        + f'ldr r2,[r0,r1];adds r1,#{COLOR_FIELD};ldr r3,[r0,r1];subs r1,r2,#1;cmp r1,#{len(host.FORMATS) - 1};bhi gate_out;'
-        f'ldr r0,[sp];ldr r1,[r0];cmp r1,#0;beq gate_out;'
-        f'ldr.w r0,[r4,#{INFO_FIELD}];cmp r0,#0;beq gate_out;bl stamp_draw;'
+        + f'ldr r2,[r0,r1];adds r1,#{COLOR_FIELD};ldr r3,[r0,r1];subs r1,r2,#1;cmp r1,#{len(host.FORMATS) - 1};bhi gate_hit_done;'
+        f'ldr r0,[sp];ldr r1,[r0];cmp r1,#0;beq gate_hit_done;'
+        f'ldr.w r0,[r4,#{INFO_FIELD}];cmp r0,#0;beq gate_hit_done;bl stamp_draw;'
+        f'gate_hit_done:{log_ex}'
         f'gate_out:pop {{r0-r3,r5,lr}};push.w {{r4-r8,lr}};movs r6,#1;mov r5,r0;movs r1,#0;'
         f'.balign 4;ldr.w pc,[pc,#0];.word {RESUME | 1};')
 
 
-def build_core(address, table, get, state_offset, grain=None, lut=None):
+def build_core(address, table, get, state_offset, grain=None, lut=None, plan=None):
     """Gate plus drawing routines, assembled as one unit at address."""
-    return assemble(_gate(get, state_offset, grain, lut) + _draw(table), address, 2048)
+    from ..debug import flight_log as flog
+    extra = 256 if (plan and flog.enabled(plan)) else 0
+    return assemble(_gate(get, state_offset, grain, lut, plan=plan) + _draw(table), address, 2048 + extra)
 
 
 def add(plan):
@@ -266,7 +274,7 @@ def add(plan):
     grain_hook = int(grain['hook'], 16) if grain and 'gate_entry' not in grain else None
     plut = plan.features.get('photo_lut')
     plut_hook = int(plut['hook'], 16) if plut and 'gate_entry' not in plut else None
-    code = build_core(entry, table, get, control['state_offset'], grain_hook, plut_hook)
+    code = build_core(entry, table, get, control['state_offset'], grain_hook, plut_hook, plan=plan)
     plan.alloc(code)
     address, expected, name = GATE
     plan.edit(address, jump(address, entry, len(expected)), name, expected)

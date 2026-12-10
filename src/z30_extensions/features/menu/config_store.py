@@ -45,11 +45,17 @@ def prepare(plan):
     )
 
 
-def code(f, paths, buf_offset):
+def code(f, paths, buf_offset, plan=None):
     """Emit Thumb-2 assembly for cfg_load_file, cfg_read and cfg_write."""
     c = constant
     n = invoke
     call = lambda name: invoke(f[name])
+    from ..debug import flight_log as flog
+    r_en = flog.emit(plan, flog.EVT_CFG_READ, flog.FLAG_ENTER, flog.BIT_CFG_READ, 'mov r1,r4;') if plan else ''
+    r_ok = flog.emit(plan, flog.EVT_CFG_READ, flog.FLAG_EXIT, flog.BIT_CFG_READ, 'mov r1,r4;movs r2,#1;') if plan else ''
+    r_no = flog.emit(plan, flog.EVT_CFG_READ, flog.FLAG_EXIT, flog.BIT_CFG_READ, 'mov r1,r4;movs r2,#0;') if plan else ''
+    w_en = flog.emit(plan, flog.EVT_CFG_WRITE, flog.FLAG_ENTER, flog.BIT_CFG_WRITE, 'mov r1,r4;') if plan else ''
+    w_ex = flog.emit(plan, flog.EVT_CFG_WRITE, flog.FLAG_EXIT, flog.BIT_CFG_WRITE, 'mov r1,r4;ldr r2,[sp,#0];') if plan else ''
     return {
         # r0 = path_ptr, r1 = buf_ptr -> r0 = valid record count (0..MAX_RECORDS), or -1.
         'cfg_load_file': f'''
@@ -79,6 +85,7 @@ def code(f, paths, buf_offset):
         # r0 = tag, r1 = out4_ptr -> r0 = 1 if found & valid, else 0.
         'cfg_read': f'''
             push {{r4-r8,lr}}; mov r4,r0; mov r5,r1;
+            {r_en}
             {call('get')} cmp r0,#0; beq not_found;
             {c('r1', buf_offset)} add r6,r0,r1;
             {c('r0', paths['primary'])} mov r1,r6; {call('cfg_load_file')}
@@ -94,13 +101,15 @@ def code(f, paths, buf_offset):
             ldr r12,[r8,#16]; eor r0,r0,r12;
             mvn r0,r0; ldr r6,[r8,#20]; cmp r0,r6; bne not_found;
             str r1,[r5]; str r2,[r5,#4]; str r3,[r5,#8]; str r12,[r5,#12];
+            {r_ok}
             movs r0,#1; pop {{r4-r8,pc}};
             next: add r8,r8,#{RECORD_BYTES}; subs r7,#1; bne loop;
-            not_found: movs r0,#0; pop {{r4-r8,pc}};
+            not_found: {r_no} movs r0,#0; pop {{r4-r8,pc}};
         ''',
         # r0 = tag, r1 = in4_ptr -> r0 = 1 on success, else 0.
         'cfg_write': f'''
             push {{r4-r9,lr}}; sub sp,#68; mov r4,r0; mov r5,r1;
+            {w_en}
             {call('get')} cmp r0,#0; beq fail;
             {c('r1', buf_offset)} add r6,r0,r1;
             {c('r0', paths['primary'])} mov r1,r6; {call('cfg_load_file')}
@@ -138,6 +147,6 @@ def code(f, paths, buf_offset):
             movs r0,#1; b out;
             open_fail: ldr r0,[sp,#8]; cmp r0,#0; blt fail; {n(FD_CLOSE)}
             fail: movs r0,#0;
-            out: add sp,#68; pop {{r4-r9,pc}};
+            out: {w_ex} add sp,#68; pop {{r4-r9,pc}};
         ''',
     }

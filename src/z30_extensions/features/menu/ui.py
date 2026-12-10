@@ -26,7 +26,7 @@ def list_top(page_offset, state='r0'):
 
 
 def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(), sidebar_parent=None,
-            group=None, sound=None, popup_offset=None, allocation_size=None, ensure_root=False, states=()):
+            group=None, sound=None, popup_offset=None, allocation_size=None, ensure_root=False, states=(), plan=None):
     """Code of the framework functions.
 
     sound: sound_ui.SoundFragments or None. popup_offset / allocation_size:
@@ -167,17 +167,27 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
     # The root page object persists, and its list cursor (+22) and first visible row
     # (+24) with it. The camera can draw a re-entered list from the top while the
     # cursor stays on the old row, so each entry starts both at the first row.
+    from ..debug import flight_log as flog
+    log_open_en = flog.emit(plan, flog.EVT_MENU_OPEN, flog.FLAG_ENTER, flog.BIT_MENU_OPEN) if plan else ''
+    log_open_ex = flog.emit(plan, flog.EVT_MENU_OPEN, flog.FLAG_EXIT, flog.BIT_MENU_OPEN) if plan else ''
+    log_ens_en = flog.emit(plan, flog.EVT_MENU_ENSURE, flog.FLAG_ENTER, flog.BIT_MENU_ENSURE) if plan else ''
+    log_ens_ex = flog.emit(plan, flog.EVT_MENU_ENSURE, flog.FLAG_EXIT, flog.BIT_MENU_ENSURE, 'ldr r1,[sp,#0];') if plan else ''
+    log_act_en = flog.emit(plan, flog.EVT_MENU_ACTION, flog.FLAG_ENTER, flog.BIT_MENU_ACTION,
+                           'mov r1,r6;mov r2,r5;mov r3,r8;') if plan else ''
+    log_act_ex = flog.emit(plan, flog.EVT_MENU_ACTION, flog.FLAG_EXIT, flog.BIT_MENU_ACTION,
+                           f'mov r1,r6;mov r2,r5;ldr r3,[r4,#{RESULT}];') if plan else ''
     code['open']=f"""
-            push {{r4,lr}}; {call('ensure')} cmp r0,#0; beq done;
+            push {{r4,lr}}; {log_open_en}{call('ensure')} cmp r0,#0; beq done;
             movs r1,#0; strh r1,[r0,#{PAGE_OFFSET + 22}]; strh r1,[r0,#{PAGE_OFFSET + 24}]; {call('labels')}
             movs r0,#2; {c('r1',PAGE_INDEX)} {native(0x1045f732)}
-            done: movs r0,#0; pop {{r4,pc}};
+            done: {log_open_ex}movs r0,#0; pop {{r4,pc}};
         """
     code['ensure']=f"""
             push {{r4-r6,lr}}; {call('get')} cmp r0,#0; bne done;
             {c('r0',STATE_ANCHOR+20)}movs r1,#0;movs r2,#1;{call('cas')}cmp r0,#1;bne done;
             {call('get')}cmp r0,#0;bne unlock;
-            {c('r0',allocation_size+31)} movs r1,#0; {native(0x10211f4c)} cmp r0,#0; beq unlock;
+            {log_ens_en}
+            {c('r0',allocation_size+31)} movs r1,#0; {native(0x10211f4c)} cmp r0,#0; beq unlock_log;
             mov r6,r0; adds r0,#31; bic r4,r0,#31;
             mov r0,r4; {c('r1',allocation_size)} {native(0x10199c40)}
             mov r0,r4; {c('r1',anchor_table)} movs r2,#32; {native(0x10199bdc)}
@@ -188,6 +198,7 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             add r0,r4,#{PAGE_OFFSET};str r0,[r5,#4];
             {page_copy} {group_copy} {category_copy} {c('r0',MAGIC)} str r0,[r4,#56];str r6,[r4,#60];mvn r0,#0;str r0,[r4,#112];str r0,[r4,#{SETTINGS_FD}];
             dmb ish;{c('r0',STATE_ANCHOR)} str r4,[r0,#16];{sound.ensure_restore if sound else ''}{page_restore}mov r0,r4;
+            unlock_log:{log_ens_ex}
             unlock:{c('r1',STATE_ANCHOR+20)}movs r2,#0;dmb ish;str r2,[r1];
             done: pop {{r4-r6,pc}};
         """
@@ -235,8 +246,9 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
         """
 
     code['action']=f"""
-            push {{r4-r8,lr}};mov r8,r0;{call('get')}mov r4,r0;cmp r4,#0;beq done;
+            push {{r4-r8,lr}};mov r8,r0;{call('get')}mov r4,r0;cmp r4,#0;beq done_no_state;
             ldrh r5,[r8,#22];ldrh r0,[r8,#24];add r5,r5,r0;ldrh r6,[r8,#2];
+            {log_act_en}
             {c('r0',POPUP_INDEX)}cmp r6,r0;bne not_popup;
             movs r0,#0;str r0,[r4,#{RESULT}];ldr r1,[r8,#4];ldrh r1,[r1,#2];
             movs r0,#2;{native(0x1045f732)}b done;not_popup:
@@ -246,7 +258,8 @@ def ui_code(f, strings, errors, anchor_table, template, child_templates, pages=(
             mov r0,r8;{call('show_error')}b done;
             render_page:mov r0,r8;{call('render')}
             draw:{c('r0',0x10453ac3)}movs r1,#3;movs r2,#7;{native(0x10453fac)}
-            done:movs r0,#0;pop {{r4-r8,pc}};
+            done:{log_act_ex}
+            done_no_state:movs r0,#0;pop {{r4-r8,pc}};
         """
 
     root_only = f"""{c('r12',PAGE_INDEX)}cmp r1,r12;bne original;

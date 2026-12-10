@@ -212,6 +212,12 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
             sizes[f'init_{name}'] = 128
             # Builds without the portrait page keep their earlier layout byte for byte.
             sizes.update({f'direct_{key}': 96 for key in keys if key != 'portrait' or portrait})
+    from ..debug import flight_log as flog
+    if flog.enabled(plan):
+        for k, add_b in (('open', 128), ('ensure', 128), ('action', 128),
+                         ('cfg_read', 160), ('cfg_write', 128), ('trigger', 128)):
+            if k in sizes:
+                sizes[k] += add_b
     f = {name: plan.alloc(bytes(size)) for name, size in sizes.items()}
     from . import text as ui_text
     if grain:
@@ -407,14 +413,14 @@ def add(plan, sound=True, menu_tab=False, modules=False, bitrate=False, aspect=F
         if modules and 'root_row' in by_key.get('modules', {}):
             plan.features['module_host']['root_row'] = by_key['modules']['root_row']
     codes = shutter_sound.code(plan, f, parts, anchor_table) if sound else {}
-    codes.update(config_store.code(f, cfg_paths, cfg_buf_offset))
+    codes.update(config_store.code(f, cfg_paths, cfg_buf_offset, plan=plan))
     from .ui import ui_code
     fragments = shutter_sound.fragments(f, strings, parts, child_templates, group) if sound else None
     codes.update(ui_code(f, strings, errors, anchor_table, template, child_templates, pages,
                          sidebar_parent=setup_parent, group=group, sound=fragments,
                          popup_offset=popup_offset, allocation_size=cfg_buf_offset + config_store.BUF_BYTES,
                          states=states,
-                         ensure_root=menu_tab))
+                         ensure_root=menu_tab, plan=plan))
     c = constant
     call = lambda name: invoke(f[name])
     owned_pages = own_indexes + [page['index'] for page in pages]

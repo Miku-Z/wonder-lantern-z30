@@ -8,15 +8,15 @@ from .platform.z30_120 import BASE
 PRESETS = ('full', 'liveview-dual', 'shutter-sound', 'm900', 'mtp-fast', 'video-rot',
            'bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'wifi-5ghz', 'date-stamp', 'film-grain', 'portrait-ui',
            'gyro-evr', 'imu-embedding', '3d-tracking', 'af-frame-colour', 'focal-length', 'photo-lut', 'imenu-page2', 'nef-menu', 'nef-uncompressed', 'nef-compressed',
-           'battery-percent')
+           'battery-percent', 'flight-log')
 LEGACY_PRESETS = ('modular', 'fn-zebra')
 FEATURE_ORDER = ('liveview-dual', 'm900', 'shutter-sound', 'mtp-fast', 'video-rot',
                  'bitrate-slowmo-uncap', 'aspect-profiles', 'photo-zebra', 'imenu-page2', 'wifi-5ghz', 'photo-lut', 'film-grain', 'date-stamp', 'portrait-ui',
                  'gyro-evr', 'imu-embedding', '3d-tracking', 'af-frame-colour', 'focal-length', 'nef-menu', 'nef-uncompressed', 'nef-compressed',
-                 'battery-percent')
+                 'battery-percent', 'flight-log')
 # Opt-in builds, not part of full. imu-embedding (a Gyroflow gyro / accelerometer track inside each clip) stays
 # opt-in until it is verified on the camera.
-EXPERIMENTAL_FEATURES = ('battery-percent', 'imu-embedding')
+EXPERIMENTAL_FEATURES = ('battery-percent', 'imu-embedding', 'flight-log')
 NEF_FIXED_FEATURES = ('nef-uncompressed', 'nef-compressed')
 NEF_COMPRESSION_FEATURES = ('nef-menu',) + NEF_FIXED_FEATURES
 FULL_FEATURES = tuple(name for name in FEATURE_ORDER
@@ -113,6 +113,9 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
                       selected_presets=selected, enabled_features=features)
         return output, report
     plan = Plan(source, tail_base=tail_base, card=card, resident=resident)
+    if 'flight-log' in features:
+        from .features.debug import flight_log
+        flight_log.prepare(plan)
     if 'imu-embedding' in features:
         from .features.gyro.imu_embedding import layout
         plan.evr_builtin_layout = layout()
@@ -233,6 +236,9 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
     if face_hook:
         from .features.modules.face_hook import add
         add(plan)
+    if 'flight-log' in features:
+        from .features.debug import flight_log
+        flight_log.finalize(plan, feature_count=len(features))
     # Images registered by features (menu tab icon, i-menu items) and their one lookup hook.
     from .features.menu.images import install as install_images
     install_images(plan)

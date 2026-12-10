@@ -27,7 +27,7 @@ STOCK = bytes.fromhex('fff76afc 0128 c7d1')
 IMU_CELL = 0xC1832D48
 
 
-def source(autostart=None):
+def source(autostart=None, tick_cb=None):
     # autostart (evr_builtin): while the module cell is still zero, a good stock
     # read with the built-in request pending starts the built-in module here.
     auto = ''
@@ -38,6 +38,10 @@ def source(autostart=None):
         movw r3, #{AUTO_CELL & 0xFFFF}; movt r3, #{AUTO_CELL >> 16}; ldr r3, [r3];
         cmp r3, #{REQUESTED}; bne stock;
         ldr.w r12, ={autostart | 1}; blx r12;'''
+    tick = ''
+    if tick_cb:
+        from ...assembly import invoke
+        tick = f' {invoke(tick_cb)}'
     return f'''
         push {{r4, r5}};
         ldr.w r12, ={ACCEL_READ | 1}; blx r12;
@@ -46,7 +50,7 @@ def source(autostart=None):
         cbz r3, {'idle' if autostart else 'stock'};
         blx r3;
         {'b stock;' if autostart else ''}{auto}
-        stock: mov r0, r4;
+        stock:{tick} mov r0, r4;
         pop {{r4, r5}};
         cmp r0, #1; bne failed;
         ldr.w pc, ={SUCCESS | 1};
@@ -59,14 +63,19 @@ def add(plan, autostart=None):
         raise ValueError('Unexpected stock bytes at the IMU hook site')
     if plan.image.words(IMU_CELL, 1) != (0,):
         raise ValueError('IMU hook cell is not zero in stock data')
-    size = 128 if autostart else 96
+    flog = plan.features.get('flight_log')
+    tick_cb = int(flog['tick'], 16) & ~1 if flog else None
+    size = (128 if autostart else 96) + (24 if tick_cb else 0)
     code = plan.alloc(bytes(size))
-    raw = assemble(source(autostart), code, size)
+    raw = assemble(source(autostart, tick_cb=tick_cb), code, size)
     for target in (ACCEL_READ, SUCCESS, FAILURE) + ((autostart,) if autostart else ()):
         if (target | 1).to_bytes(4, 'little') not in raw:
             raise ValueError('IMU hook lost a stock call or branch target')
     plan.put(code, raw)
     plan.edit(SITE, jump(SITE, code, 8), 'imu-task-hook', expected=STOCK)
+    if flog:
+        flog['imu_hooked'] = True
+        flog['imu_owner'] = 'imu-hook'
     plan.features['imu_hook'] = dict(
         site=hex(SITE), code=hex(code), cell=hex(IMU_CELL),
         callback='cb(stock_accel_result r0) in the stock IMU task after its accel read',

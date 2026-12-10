@@ -5,7 +5,7 @@
 from ..menu.layout import *
 from ...assembly import constant, invoke
 
-def audio_code(addresses, path_table, anchor_table):
+def audio_code(addresses, path_table, anchor_table, plan=None):
     codes = {}
     c = constant
     def call(name): return invoke(addresses[name])
@@ -101,12 +101,18 @@ def audio_code(addresses, path_table, anchor_table):
             done: pop {{r4,pc}};
         """
 
+    from ..debug import flight_log as flog
+    log_snd_en = flog.emit(plan, flog.EVT_SOUND_TRIG, flog.FLAG_ENTER, flog.BIT_SOUND_TRIG,
+                           f'ldr r1,[r4,#{SELECTED}];ldr r2,[r4,#{BUSY}];') if plan else ''
+    log_snd_ex = flog.emit(plan, flog.EVT_SOUND_TRIG, flog.FLAG_EXIT, flog.BIT_SOUND_TRIG,
+                           f'ldr r1,[sp,#0];ldr r2,[r4,#{BUSY}];ldr r3,[r4,#{RESULT}];') if plan else ''
     codes['trigger']=f"""
-            push {{r4-r6,lr}}; {call('ensure')} mov r4,r0; cmp r4,#0; beq no;
-            ldr r0,[r4,#{ENABLED}]; cmp r0,#1; bne no;
-            ldr r0,[r4,#{LENGTH}]; cmp r0,#0; beq no;
-            {c('r0',0x188c)} {native(0x101993de)} cmp r0,#0; bne no;
-            {c('r0',0x57b)} {native(0x101993de)} cmp r0,#1; bne no;
+            push {{r4-r6,lr}}; {call('ensure')} mov r4,r0; cmp r4,#0; beq no_plain;
+            ldr r0,[r4,#{ENABLED}]; cmp r0,#1; bne no_plain;
+            ldr r0,[r4,#{LENGTH}]; cmp r0,#0; beq no_plain;
+            {c('r0',0x188c)} {native(0x101993de)} cmp r0,#0; bne no_plain;
+            {c('r0',0x57b)} {native(0x101993de)} cmp r0,#1; bne no_plain;
+            {log_snd_en}
             ldr r0,[r4,#{BUSY}]; cmp r0,#1; beq no;
             cmp r0,#0; bne pending;
             {c('r0',0xc1885a50)} ldrb r0,[r0]; cmp r0,#0; bne no;
@@ -114,7 +120,9 @@ def audio_code(addresses, path_table, anchor_table):
             mov r0,r4; {call('start')} b done;
             pending: cmp r0,#4; bhi no;
             movs r0,#1; str r0,[r4,#{PENDING}]; mov r0,r4; {call('stop')} b done;
-            no: movs r0,#0; done: pop {{r4-r6,pc}};
+            no: movs r0,#0;
+            done: {log_snd_ex}pop {{r4-r6,pc}};
+            no_plain: movs r0,#0; pop {{r4-r6,pc}};
         """
 
     codes['complete']=f"""
