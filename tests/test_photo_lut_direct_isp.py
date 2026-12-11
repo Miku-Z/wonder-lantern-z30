@@ -27,24 +27,24 @@ GET_FN = 0x20017F00
 ENSURE = 0x20017E00
 HDR_BUF = 0x20003000
 MIPU_BUF = 0x20004000
-CACHE = 0x20005000
 STATE = 0x20007000
 OFF_STR = 0x20008000
 EMPTY_STR = 0x20008020
 FONT = 0x20009000
 HUD_STATE = 0x2000B000
-STOCK_SNAP = 0x2000C000
 BITMAP = 0x2000E000
 PALETTE = 0x20012000
 BANKS = 0x20012100
+STOCK_SNAP = 0x20020000
+CACHE = 0x20024000
 PARAM = 0x20040000
 HANDLE = 0x20050000
 STOP = 0x20060000
 STACK = 0x2007F000
 
 
-def _make_mipu_payload(direct_isp=True):
-    flags = hl.MIPU_FLAG_VALID | (hl.MIPU_FLAG_DIRECT_ISP if direct_isp else 0)
+def _make_mipu_payload(direct_isp=True, rgb65=False):
+    flags = hl.MIPU_FLAG_VALID | (hl.MIPU_FLAG_DIRECT_ISP if direct_isp else 0) | (hl.MIPU_FLAG_RGB65 if rgb65 else 0)
     mp01 = hl.pack_mipu_block(dict(
         flags=flags,
         cmat=[1124, -50, -50, 0, 1024, 0, 0, 0, 1024],
@@ -54,7 +54,19 @@ def _make_mipu_payload(direct_isp=True):
         y2c=[1024, 1024, 1536, 1024, 1024],
     ))
     hs01 = hl.pack_hs01_block(dict(flags=hl.HSL_FLAG_VALID, sectors=[(320, 32, 16, -8)] * 32))
-    return mp01 + hs01
+    if not rgb65:
+        return mp01 + hs01 + b'\0' * hl.RGB65_BLOCK_BYTES
+    # Distinct per-channel 65-pt curves in 0..4095 (R lifted +400, G lifted +200, B lowered -200)
+    def _mk(delta):
+        out, prev = [], 0
+        for i in range(65):
+            base = min(4095, i * 64)
+            v = max(prev, min(4095, base + delta if 0 < i < 64 else base))
+            out.append(v)
+            prev = v
+        return out
+    rg01 = hl.pack_rg01_block(dict(flags=hl.RGB65_FLAG_VALID, rgb_r=_mk(400), rgb_g=_mk(200), rgb_b=_mk(-200)))
+    return mp01 + hs01 + rg01
 
 
 @unittest.skipUnless(Uc, 'needs unicorn')
@@ -66,10 +78,10 @@ class DirectIspMipuTest(unittest.TestCase):
         uc.mem_write(MIPU_HOOK, assemble(pl._mipu_hook_asm(GET_FN, 0, MIPU_BUF, STOCK_SNAP), MIPU_HOOK, pl.MIPU_HOOK_BYTES))
         uc.mem_write(pl.MIPU_APPLY_RESUME, assemble('movs r0,#0;pop.w {r4-r8,pc};', pl.MIPU_APPLY_RESUME, 16))
         uc.mem_write(GET_FN, assemble(f'movw r0,#{STATE & 0xffff};movt r0,#{STATE >> 16};bx lr;', GET_FN, 16))
-        for stub in (pl.MIPU_WRITE_CMAT, pl.MIPU_WRITE_TONE, pl.MIPU_WRITE_Y2C, pl.MIPU_WRITE_HSL):
+        for stub in (pl.MIPU_WRITE_CMAT, pl.MIPU_WRITE_TONE, pl.MIPU_WRITE_RGB65, pl.MIPU_WRITE_Y2C, pl.MIPU_WRITE_HSL):
             uc.mem_write(stub, assemble('movs r0,#0;bx lr;', stub, 8))
 
-        writes = {'cmat': [], 'tone': [], 'y2c': {}, 'hsl': {}}
+        writes = {'cmat': [], 'tone': [], 'rgb65': {}, 'y2c': {}, 'hsl': {}}
 
         def on_code(u, addr, size, _):
             if addr == pl.MIPU_WRITE_CMAT:
@@ -78,6 +90,9 @@ class DirectIspMipuTest(unittest.TestCase):
             elif addr == pl.MIPU_WRITE_TONE:
                 bank, ch, ptr = u.reg_read(UC_ARM_REG_R1), u.reg_read(UC_ARM_REG_R2), u.reg_read(UC_ARM_REG_R3)
                 writes['tone'].append((bank, ch, struct.unpack('<205H', bytes(u.mem_read(ptr, 410)))))
+            elif addr == pl.MIPU_WRITE_RGB65:
+                bank, ch, ptr = u.reg_read(UC_ARM_REG_R1), u.reg_read(UC_ARM_REG_R2), u.reg_read(UC_ARM_REG_R3)
+                writes['rgb65'][(bank, ch)] = struct.unpack('<66H', bytes(u.mem_read(ptr, 132)))
             elif addr == pl.MIPU_WRITE_Y2C:
                 bank, kind, ptr = u.reg_read(UC_ARM_REG_R1), u.reg_read(UC_ARM_REG_R2), u.reg_read(UC_ARM_REG_R3)
                 writes['y2c'][(bank, kind)] = struct.unpack('<257H', bytes(u.mem_read(ptr, 514)))
@@ -87,7 +102,7 @@ class DirectIspMipuTest(unittest.TestCase):
 
         uc.hook_add(UC_HOOK_CODE, on_code, begin=0x1011D800, end=0x1011DE00)
 
-        # Populate a full stock param_struct (CMAT + TONE + Y2C + 12 HSL)
+        # Populate a full stock param_struct (CMAT + TONE + RGB65 + Y2C + 12 HSL)
         cmat_addr = PARAM + 0x100
         y2c_ptrs = PARAM + 0x200
         y2c_b0 = PARAM + 0x300
@@ -95,6 +110,8 @@ class DirectIspMipuTest(unittest.TestCase):
         hsl_data = PARAM + 0x700
         tone_ptrs = PARAM + 0xB00
         tone_data = PARAM + 0xC00
+        rgb65_ptrs = PARAM + 0x1600
+        rgb65_data = PARAM + 0x1700
 
         stock_cmat = (1024, 0, 0, 0, 1024, 0, 0, 0, 1024, 0)
         uc.mem_write(cmat_addr, struct.pack('<10h', *stock_cmat))
@@ -108,6 +125,16 @@ class DirectIspMipuTest(unittest.TestCase):
             t_addrs.append(a)
         uc.mem_write(tone_ptrs, struct.pack('<6I', *t_addrs))
         uc.mem_write(PARAM + 0x5C, struct.pack('<I', tone_ptrs))
+
+        # Default param+0x64: LV alternating65 (0, 64, ..., 4095, 0) for all 6 slots
+        lv65 = [min(4095, i * 64) for i in range(65)] + [0]
+        r_addrs = []
+        for s in range(6):
+            a = rgb65_data + s * 132
+            uc.mem_write(a, struct.pack('<66H', *lv65))
+            r_addrs.append(a)
+        uc.mem_write(rgb65_ptrs, struct.pack('<6I', *r_addrs))
+        uc.mem_write(PARAM + 0x64, struct.pack('<I', rgb65_ptrs))
 
         uc.mem_write(y2c_b0, struct.pack('<258H', *([6000] * 257 + [0])))
         uc.mem_write(y2c_ptrs, struct.pack('<4I', 0, 0, y2c_b0, 0))
@@ -233,6 +260,170 @@ class DirectIspMipuTest(unittest.TestCase):
         self.assertEqual(events, [('pool_free', 0x12345678, 3)])
         self.assertEqual(struct.unpack('<I', bytes(uc.mem_read(STATE + pl.ST_WRAPPER, 4)))[0], 0)
         self.assertEqual(struct.unpack('<I', bytes(uc.mem_read(STATE + pl.ST_CALLS, 4)))[0], 0)
+
+    def test_rgb65_live_view_alternating65_and_restore_to_off(self):
+        uc, writes = self._setup_mipu_vm()
+        uc.mem_write(MIPU_BUF, _make_mipu_payload(direct_isp=True, rgb65=True))
+        uc.mem_write(STATE, struct.pack('<I', 1))
+        uc.mem_write(STATE + pl.ST_STRENGTH, struct.pack('<I', 0))  # 100%
+        uc.mem_write(STOCK_SNAP, bytes(2 * pl.STOCK_SNAP_BYTES))
+        uc.mem_write(STOCK_SNAP + pl.SNAP_GEN, struct.pack('<I', 1))
+
+        # LV call on gen change: restores stock TONE_LUT (never composes MP01 tone!),
+        # writes all 6 RGB65 slots (65 entries + 0 pad), and snapshots param+0x64.
+        self._run_mipu(uc, pl.MIPU_LV_RETURN_SITES[3], inst=0, dual_flag=0)
+        self.assertEqual(len(writes['tone']), 6)
+        self.assertEqual(writes['tone'][0][2][0], 0)
+        self.assertEqual(writes['tone'][0][2][102], 2048)
+        self.assertEqual(writes['tone'][0][2][204], 4095)
+        self.assertEqual(len(writes['rgb65']), 6)
+        r_tbl = writes['rgb65'][(0, 0)]
+        g_tbl = writes['rgb65'][(0, 1)]
+        b_tbl = writes['rgb65'][(0, 2)]
+        self.assertEqual(r_tbl[0], 0)
+        self.assertEqual(r_tbl[32], 2048 + 400)
+        self.assertEqual(r_tbl[64], 4095)
+        self.assertEqual(r_tbl[65], 0)
+        self.assertEqual(g_tbl[32], 2048 + 200)
+        self.assertEqual(b_tbl[32], 2048 - 200)
+        # Steady-state LV frame (SNAP_APPLIED == SNAP_GEN): TONE_LUT is NOT touched at all!
+        writes['tone'].clear()
+        self._run_mipu(uc, pl.MIPU_LV_RETURN_SITES[3], inst=0, dual_flag=0)
+        self.assertEqual(writes['tone'], [])
+        # Verify SNAP_FLAGS bit 4 (rgb65_ok) is set!
+        snap_flags = struct.unpack('<I', bytes(uc.mem_read(STOCK_SNAP + pl.SNAP_FLAGS, 4)))[0]
+        self.assertTrue(snap_flags & 0x10)
+
+        # Switch LUT to OFF (slot=0, bump SNAP_GEN): must restore stock linear 0, 64, ..., 4095 on param+0x64!
+        writes['rgb65'].clear()
+        uc.mem_write(STATE, struct.pack('<I', 0))
+        uc.mem_write(MIPU_BUF, struct.pack('<I', 0))
+        uc.mem_write(STOCK_SNAP + pl.SNAP_GEN, struct.pack('<I', 2))
+        self._run_mipu(uc, pl.MIPU_LV_RETURN_SITES[3], inst=0, dual_flag=0)
+        self.assertEqual(len(writes['rgb65']), 6)
+        self.assertEqual(writes['rgb65'][(0, 0)][32], 2048)
+        self.assertEqual(writes['rgb65'][(0, 0)][64], 4095)
+
+    def test_rgb65_still_capture_split129_monotonic_and_strength_blend(self):
+        uc, writes = self._setup_mipu_vm()
+        uc.mem_write(MIPU_BUF, _make_mipu_payload(direct_isp=True, rgb65=True))
+        uc.mem_write(STATE, struct.pack('<I', 1))
+        uc.mem_write(STATE + pl.ST_STRENGTH, struct.pack('<I', 0))  # 100%
+
+        # Populate stock param+0x64 with Still Capture split129 tables:
+        #   bank 0 (slots 0,2,4): first66 = 0, 32, ..., 2080
+        #   bank 1 (slots 1,3,5): final63 = 2112, 2144, ..., 4095, 0, 0, 0
+        first66 = [i * 32 for i in range(66)]
+        final63 = [min(4095, (66 + i) * 32) for i in range(63)] + [0, 0, 0]
+        rgb65_data = PARAM + 0x1700
+        for s in range(6):
+            tbl = first66 if (s & 1) == 0 else final63
+            uc.mem_write(rgb65_data + s * 132, struct.pack('<66H', *tbl))
+
+        snap_before = bytes([0xA5] * (2 * pl.STOCK_SNAP_BYTES))
+        uc.mem_write(STOCK_SNAP, snap_before)
+
+        self._run_mipu(uc, pl.MIPU_STILL_RETURN_SITES[1], inst=0, dual_flag=1)
+        self.assertEqual(bytes(uc.mem_read(STOCK_SNAP, len(snap_before))), snap_before)
+        self.assertEqual(writes['tone'], [])
+        self.assertEqual(len(writes['rgb65']), 6)
+        b0 = writes['rgb65'][(0, 0)]  # R bank 0 (first66)
+        b1 = writes['rgb65'][(1, 0)]  # R bank 1 (final63)
+        # Check midpoint interpolation at index 1 (v=32 -> halfway between 0 and 64+400=464 -> 232!)
+        self.assertEqual(b0[0], 0)
+        self.assertEqual(b0[1], 232)
+        self.assertEqual(b0[64], 2048 + 400)
+        self.assertEqual(b0[65], 2080 + 400)
+        # Seamless boundary across bank 0 -> bank 1: 2080+400=2480 <= 2112+400=2512
+        self.assertEqual(b1[0], 2112 + 400)
+        self.assertEqual(b1[62], 4095)
+        self.assertEqual(b1[63:66], (0, 0, 0))
+
+        # Test 50% strength (ST_STRENGTH = 2): R delta +400 -> +200!
+        writes['rgb65'].clear()
+        uc.mem_write(STATE + pl.ST_STRENGTH, struct.pack('<I', 2))
+        self._run_mipu(uc, pl.MIPU_STILL_RETURN_SITES[1], inst=0, dual_flag=1)
+        self.assertEqual(writes['rgb65'][(0, 0)][64], 2048 + 200)
+        self.assertEqual(writes['rgb65'][(1, 0)][0], 2112 + 200)
+
+    def test_scan_slots_reads_rg01_block_and_apply_preview_populates_mipu_buf(self):
+        uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        uc.mem_map(0x10000000, 0x01000000)
+        uc.mem_map(0x20000000, 0x00080000)
+        uc.mem_map(0xC1800000, 0x00100000)
+        core = pl.build_core(
+            CORE, GET_FN, 0, BITMAP, PALETTE, BANKS, MIPU_BUF,
+            CACHE, HDR_BUF, OFF_STR, EMPTY_STR, FONT, HUD_STATE,
+            ENSURE, GET_FN, is_card=True, stock_snap=STOCK_SNAP,
+        )
+        uc.mem_write(CORE, core)
+        uc.mem_write(OFF_STR, b'OFF\0')
+        uc.mem_write(EMPTY_STR, b'(Empty)\0')
+
+        # Build a valid 1024-byte RGB65 .YF4 file in memory for slot 1 (LUT01.YF4)
+        payload = _make_mipu_payload(direct_isp=True, rgb65=True)
+        yf4 = bytearray(hl.RGB65_FILE_BYTES)
+        struct.pack_into('<4I', yf4, 0, hl.YF4_MAGIC, 1, hl.YF4_HEADER_BYTES, 0)
+        yf4[48:80] = b'Hidamari_65'.ljust(32, b'\0')
+        yf4[hl.MIPU_BLOCK_OFFSET:hl.MIPU_BLOCK_OFFSET + hl.MIPU_TOTAL_BYTES] = payload[:hl.MIPU_TOTAL_BYTES]
+        yf4[hl.YF4_HEADER_BYTES:hl.YF4_HEADER_BYTES + hl.RGB65_BLOCK_BYTES] = payload[hl.MIPU_TOTAL_BYTES:]
+        files = {'A:\\Z30\\LUT\\LUT01.YF4': bytes(yf4)}
+        fds = {}
+        next_fd = [10]
+
+        def ret(val):
+            uc.reg_write(UC_ARM_REG_R0, val & 0xFFFFFFFF)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+        def hook(u, addr, size, _):
+            if addr == STOP:
+                u.emu_stop()
+            elif addr == pl.CACHE_CLEAN_INVALIDATE or addr == pl.CACHE_CLEAN:
+                ret(0)
+            elif addr == pl.FS_OPEN:
+                p = u.reg_read(UC_ARM_REG_R0)
+                name = bytes(u.mem_read(p, 32)).split(b'\0', 1)[0].decode('ascii', 'ignore')
+                if name in files:
+                    fd = next_fd[0]; next_fd[0] += 1
+                    fds[fd] = [files[name], 0]
+                    ret(fd)
+                else:
+                    ret(0xFFFFFFFF)
+            elif addr == pl.FS_READ:
+                fd, buf, n, got_ptr = (u.reg_read(UC_ARM_REG_R0), u.reg_read(UC_ARM_REG_R1),
+                                       u.reg_read(UC_ARM_REG_R2), u.reg_read(UC_ARM_REG_R3))
+                data, pos = fds[fd]
+                chunk = data[pos:pos + n]
+                fds[fd][1] = pos + len(chunk)
+                u.mem_write(buf, chunk)
+                u.mem_write(got_ptr, struct.pack('<I', len(chunk)))
+                ret(0)
+            elif addr == pl.FS_CLOSE:
+                fds.pop(u.reg_read(UC_ARM_REG_R0), None)
+                ret(0)
+
+        uc.hook_add(UC_HOOK_CODE, hook)
+        # 1. Call plut_scan_slots(force=1)
+        uc.reg_write(UC_ARM_REG_CPSR, 0x30)
+        uc.reg_write(UC_ARM_REG_SP, STACK)
+        uc.reg_write(UC_ARM_REG_R0, 1)
+        uc.reg_write(UC_ARM_REG_LR, STOP | 1)
+        uc.emu_start((CORE + pl.ENTRY_SCAN) | 1, STOP, count=200000)
+        self.assertEqual(uc.reg_read(UC_ARM_REG_R0), 1)
+        self.assertEqual(fds, {})
+
+        # 2. Call plut_apply_preview(state=STATE, slot=1, flags=1)
+        uc.reg_write(UC_ARM_REG_SP, STACK)
+        uc.reg_write(UC_ARM_REG_R0, STATE)
+        uc.reg_write(UC_ARM_REG_R1, 1)
+        uc.reg_write(UC_ARM_REG_R2, 1)  # UI caller (no sleeps)
+        uc.reg_write(UC_ARM_REG_LR, STOP | 1)
+        uc.emu_start((CORE + pl.ENTRY_PREVIEW) | 1, STOP, count=50000)
+        self.assertEqual(uc.reg_read(UC_ARM_REG_R0), 1)
+
+        # Verify all 808 bytes (MP01 + HS01 + RG01) landed verbatim in MIPU_BUF!
+        got_mipu = bytes(uc.mem_read(MIPU_BUF, hl.MIPU_EXT_TOTAL_BYTES))
+        self.assertEqual(got_mipu, payload)
 
 
 if __name__ == '__main__':
