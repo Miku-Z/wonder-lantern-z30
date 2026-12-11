@@ -25,6 +25,7 @@ MIPU_BLOCK_BYTES = 144
 MIPU_MAGIC = 0x3130504D  # 'MP01'
 MIPU_FLAG_VALID = 1
 MIPU_FLAG_BW = 2
+MIPU_FLAG_DIRECT_ISP = 4
 HSL_BLOCK_OFFSET = MIPU_BLOCK_OFFSET + MIPU_BLOCK_BYTES  # 0xF0 (240)
 HSL_SECTORS = 32
 HSL_BLOCK_BYTES = 8 + HSL_SECTORS * 8                    # 264 bytes (0xF0..0x1F7)
@@ -454,6 +455,36 @@ def build_yf4_from_cube_text(cube_text, out_path, title=None, source='<cube>'):
     out_path.write_bytes(bytes(header) + payload)
     return dict(source=str(source), output=str(out_path), source_size=size,
                 bytes=YF4_FILE_BYTES, payload_sha256=digest.hex(), mipu=mipu, hs01=hs01)
+
+
+def build_direct_isp_yf4_from_grid65(grid65, out_path, title=None, source='<direct-isp>'):
+    """Compile a 65^3 LUT into a 512-byte Direct-ISP .YF4 (MIPU hardware only, 0 payload)."""
+    mipu, hs01 = compile_grid65_to_preview(grid65)
+    mipu = dict(mipu, flags=int(mipu['flags']) | MIPU_FLAG_DIRECT_ISP)
+    mipu_blob = pack_mipu_block(mipu)
+    hs01_blob = pack_hs01_block(hs01)
+    digest = hashlib.sha256(mipu_blob + hs01_blob).digest()
+    label = (title or Path(source).stem).encode('ascii', 'replace')[:32].ljust(32, b'\0')
+    header = bytearray(YF4_HEADER_BYTES)
+    struct.pack_into('<4I', header, 0, YF4_MAGIC, 1, YF4_HEADER_BYTES, 0)
+    header[16:48] = digest
+    header[48:80] = label
+    header[MIPU_BLOCK_OFFSET:MIPU_BLOCK_OFFSET + MIPU_BLOCK_BYTES] = mipu_blob
+    header[HSL_BLOCK_OFFSET:HSL_BLOCK_OFFSET + HSL_BLOCK_BYTES] = hs01_blob
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(bytes(header))
+    return dict(source=str(source), output=str(out_path), bytes=YF4_HEADER_BYTES,
+                header_sha256=digest.hex(), mipu=mipu, hs01=hs01)
+
+
+def build_direct_isp_yf4_from_cube_text(cube_text, out_path, title=None, source='<cube>'):
+    """Convert a .cube document string to a 512-byte Direct-ISP .YF4 file."""
+    size, rows = parse_cube_text(cube_text)
+    grid65 = resample_to_65_u16(size, rows)
+    info = build_direct_isp_yf4_from_grid65(grid65, out_path, title=title, source=source)
+    info['source_size'] = size
+    return info
 
 
 def build_yf4_file(cube_path, out_path, title=None):
