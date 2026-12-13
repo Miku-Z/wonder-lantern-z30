@@ -262,13 +262,13 @@ MIPU_Y2C_MAX = 16383
 # The host model matches the LUTs (chroma ratio ~1.00 on the built-in presets), but on the
 # camera the preview reads stronger than the saved JPEG (user report 2026-12-09): the stock
 # chroma gain behind the LUT is not the constant STOCK_Y2C_BOOST the host fits against.
-PREVIEW_CHROMA_TRIM_Q10 = 870   # 0.85
+PREVIEW_CHROMA_TRIM_Q10 = 1024  # 1.00 (experimental: un-trimmed v5 preview)
 # Live-view preview mix (quarters of the LUT strength): the MIPU fit (3x3 matrix + curves) is
 # only an approximation of the 3D LUT, so the preview shows part of it over the stock colours
 # and the scene stays easy to read (user request 2026-12-09: 50 %, or even 25 %). Photos keep
 # the full 3D LUT. Weight = max(1, (strength_weight * MIX + 2) >> 2) in quarters: 100 % -> 2,
 # 75 % -> 2, 50 % -> 1, 25 % -> 1 with MIX = 2.
-PREVIEW_MIX_QUARTERS = 2
+PREVIEW_MIX_QUARTERS = 4
 # Live View / Video return addresses calling 0x100C93B6 (Still Capture 0x42180801 is NOT listed!)
 MIPU_LV_RETURN_SITES = (
     0x100C9AA8 + 5,  # MIPU1 LiveView/Video init (0x42180802)
